@@ -1,1 +1,55 @@
+name: Torneos Lucyana
 
+on:
+  schedule:
+    # OJO: GitHub usa UTC. Lima = UTC-5, entonces hora Lima + 5 = UTC.
+    - cron: '0 13 * * 0'   # Domingo 08:00 Lima -> clasicos de lunes a viernes
+    - cron: '0 13 * * 5'   # Viernes 08:00 Lima -> sabado y domingo
+
+  workflow_dispatch:        # boton "Run workflow" para probar cuando quieras
+    inputs:
+      modo:
+        description: 'Que torneos crear'
+        type: choice
+        required: true
+        default: semana
+        options: [semana, finde]
+      dry_run:
+        description: 'Simular sin crear nada'
+        type: boolean
+        required: true
+        default: true
+
+jobs:
+  crear:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: pip install requests
+
+      - name: Decidir el modo segun el disparador
+        id: cfg
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "modo=${{ inputs.modo }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 13 * * 0" ]; then
+            echo "modo=semana" >> "$GITHUB_OUTPUT"
+          else
+            echo "modo=finde" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Crear torneos
+        run: python crear_torneos.py ${{ steps.cfg.outputs.modo }}
+        env:
+          LICHESS_TOKEN:    ${{ secrets.LICHESS_TOKEN }}
+          TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DRY_RUN:          ${{ inputs.dry_run }}
