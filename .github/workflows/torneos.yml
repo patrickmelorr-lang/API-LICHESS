@@ -23,12 +23,21 @@ on:
         required: true
         default: true
 
+permissions:
+  contents: write           # solo para subir el registro
+
+concurrency:                # nunca dos ejecuciones a la vez
+  group: torneos
+  cancel-in-progress: false
+
 jobs:
   crear:
     runs-on: ubuntu-latest
     steps:
       - name: Descargar el repositorio
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # la version mas reciente de la rama
 
       - name: Instalar Python
         uses: actions/setup-python@v5
@@ -36,25 +45,44 @@ jobs:
           python-version: '3.12'
 
       - name: Instalar dependencias
-        run: pip install requests
+        run: pip install requests==2.32.4
 
       - name: Decidir el modo segun el disparador
         id: cfg
-        run: |
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            echo "modo=${{ github.event.client_payload.modo }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "modo=${{ inputs.modo }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event.schedule }}" = "0 13 * * 0" ]; then
-            echo "modo=semana" >> "$GITHUB_OUTPUT"
-          else
-            echo "modo=finde" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Crear torneos
-        run: python crear_torneos.py ${{ steps.cfg.outputs.modo }}
         env:
+          EVENTO: ${{ github.event_name }}
+          MODO_BOT: ${{ github.event.client_payload.modo }}
+          MODO_MANUAL: ${{ inputs.modo }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          case "$EVENTO" in
+            repository_dispatch) modo="$MODO_BOT" ;;
+            workflow_dispatch)   modo="$MODO_MANUAL" ;;
+            *) if [ "$CRON" = "0 13 * * 0" ]; then modo=semana; else modo=finde; fi ;;
+          esac
+          case "$modo" in
+            semana|finde) echo "modo=$modo" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Modo no valido"; exit 1 ;;
+          esac
+
+      - name: Crear y revisar torneos
+        run: python crear_torneos.py "$MODO"
+        env:
+          MODO:             ${{ steps.cfg.outputs.modo }}
           LICHESS_TOKEN:    ${{ secrets.LICHESS_TOKEN }}
           TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WHATSAPP_LINK:    ${{ secrets.WHATSAPP_LINK }}
           DRY_RUN:          ${{ inputs.dry_run }}
+
+      - name: Subir el registro (commit)
+        if: always()
+        run: |
+          [ -f registro/torneos.md ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add registro/torneos.md
+          git diff --cached --quiet && exit 0
+          git commit -m "Registro de torneos (ejecucion #${GITHUB_RUN_NUMBER})"
+          git pull --rebase
+          git push

@@ -10,12 +10,15 @@ USO
 
 VARIABLES DE ENTORNO
     LICHESS_TOKEN      (obligatoria) token con scope tournament:write
-    TELEGRAM_TOKEN     (opcional)    token del bot de BotFather
-    TELEGRAM_CHAT_ID   (opcional)    tu chat id
+    TELEGRAM_TOKEN     (obligatoria) token del bot de BotFather
+    TELEGRAM_CHAT_ID   (obligatoria) tu chat id
+    WHATSAPP_LINK      (opcional)    enlace del grupo de WhatsApp
     DRY_RUN            (opcional)    "true" para simular
 """
 
+import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta
@@ -30,6 +33,11 @@ import requests
 LIMA = ZoneInfo("America/Lima")
 TEAM_ID = "ie-lucyana"
 API_TORNEOS = "https://lichess.org/api/tournament"
+API_EQUIPO = f"https://lichess.org/api/team/{TEAM_ID}/arena"
+REGISTRO = "registro/torneos.md"
+
+# Enlace sin "https://", tal como se comparte (se lee del entorno)
+LINK_WHATSAPP = os.environ.get("WHATSAPP_LINK", "").strip().removeprefix("https://")
 
 # --- Ancla de la numeracion -------------------------------------------
 # El lunes 03/08/2026 fue el torneo N.o 995.
@@ -51,11 +59,10 @@ DESCRIPCION = (
     "Registrar en el formulario su inscripcion al Torneo\n"
     "https://forms.gle/uuGQBZLHD6vWoYyX6\n"
     "(Opcional y solo se registra una vez)\n"
-    "Unirse al Whatsapp: https://chat.whatsapp.com/F3DbRI9phwj33MplEcw137\n"
+    + (f"Unirse al Whatsapp: https://{LINK_WHATSAPP}\n" if LINK_WHATSAPP else "") +
     "Unirse al equipo: https://lichess.org/team/ie-lucyana"
 )
 
-LINK_WHATSAPP = "chat.whatsapp.com/F3DbRI9phwj33MplEcw137"
 LINK_EQUIPO = "lichess.org/team/ie-lucyana"
 
 # --- Plantilla de la semana -------------------------------------------
@@ -111,14 +118,12 @@ PAUSA_ENTRE_TORNEOS = 2      # segundos, para no chocar con el rate limit
 def lunes_objetivo(modo: str, hoy: date) -> date:
     """Devuelve el lunes de la semana a la que pertenecen los torneos a crear.
 
-    modo 'semana': corre el domingo -> apunta al lunes SIGUIENTE.
-    modo 'finde' : corre el viernes -> apunta al lunes de ESA MISMA semana.
+    modo 'semana': lunes -> semana actual; domingo (o martes a sabado) ->
+                   semana siguiente.
+    modo 'finde' : la semana en curso (lunes a domingo).
     """
     if modo == "semana":
-        dias = (0 - hoy.weekday()) % 7
-        if dias == 0:
-            dias = 7          # si lo corres un lunes, apunta al siguiente
-        return hoy + timedelta(days=dias)
+        return hoy + timedelta(days=(-hoy.weekday()) % 7)
     return hoy - timedelta(days=hoy.weekday())
 
 
@@ -216,28 +221,130 @@ def crear_en_lichess(t: dict, token: str) -> str:
     raise RuntimeError("Rate limit persistente despues de 3 intentos.")
 
 
-def enviar_telegram(texto: str) -> None:
+def enviar_telegram(texto: str) -> bool:
+    """Envia un mensaje. Devuelve True solo si Telegram lo acepto."""
     token = os.environ.get("TELEGRAM_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
-        print("Telegram no configurado (faltan secrets). Se omite el envio.")
-        return
+        print("ERROR: faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID.")
+        return False
 
     # Sin parse_mode a proposito: asi los asteriscos llegan literales
     # y al pegarlos en WhatsApp se convierten en negrita.
-    r = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data={
-            "chat_id": chat_id,
-            "text": texto,
-            "disable_web_page_preview": "true",
-        },
-        timeout=30,
-    )
-    if r.status_code >= 400:
-        print(f"Error enviando a Telegram: {r.status_code} {r.text[:300]}")
+    for intento in range(1, 4):
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={"chat_id": chat_id, "text": texto,
+                      "disable_web_page_preview": "true"},
+                timeout=30,
+            )
+            if r.ok:
+                print("Mensaje enviado a Telegram.")
+                return True
+            print(f"Telegram respondio {r.status_code} (intento {intento}/3)")
+        except requests.RequestException as e:
+            # no se imprime el detalle: la URL contiene el token
+            print(f"Fallo de red con Telegram: {type(e).__name__}")
+        time.sleep(3)
+    return False
+
+
+# =========================================================================
+#  REVISION DE TORNEOS
+# =========================================================================
+
+def torneos_del_equipo() -> dict:
+    """{numero: [torneos]} con los torneos del club que ya estan en Lichess."""
+    patron = re.compile(rf"^(\d+) {re.escape(NOMBRE_BASE)}( Arena)?$")
+    r = requests.get(API_EQUIPO, params={"max": 100},
+                     headers={"Accept": "application/x-ndjson"}, timeout=30)
+    r.raise_for_status()
+    encontrados = {}
+    for linea in r.text.splitlines():
+        if not linea.strip():
+            continue
+        torneo = json.loads(linea)
+        m = patron.match(torneo.get("fullName", ""))
+        if m:
+            encontrados.setdefault(int(m.group(1)), []).append(torneo)
+    return encontrados
+
+
+def verificar(torneo_id: str, numero: int) -> bool:
+    """Comprueba que el torneo existe en Lichess y tiene el numero correcto."""
+    for intento in range(1, 4):
+        try:
+            r = requests.get(f"{API_TORNEOS}/{torneo_id}", timeout=30)
+            if r.ok and r.json().get("fullName", "").startswith(f"{numero} "):
+                return True
+        except (requests.RequestException, ValueError):
+            pass
+        time.sleep(2 * intento)
+    return False
+
+
+def procesar(t: dict, existentes: dict, token: str, dry_run: bool) -> None:
+    """Revisa un torneo y lo crea solo si falta. Deja el resultado en t."""
+    previos = existentes.get(t["numero"], [])
+    if previos:
+        t["id"], t["estado"] = previos[0]["id"], "YA EXISTIA"
+        if len(previos) > 1:
+            t["aviso"] = f"hay {len(previos)} torneos con el numero {t['numero']}"
+        elif previos[0].get("startsAt") not in (None, t["start_ms"]):
+            t["aviso"] = f"el {t['numero']} ya existe con otra fecha u hora"
+        return
+
+    if t["inicio"] <= datetime.now(LIMA):
+        t["estado"] = "SALTADO (fecha pasada)"
+        return
+
+    if dry_run:
+        t["id"], t["estado"] = "XXXXXXXX", "SIMULADO"
+        return
+
+    try:
+        t["id"] = crear_en_lichess(t, token)
+    except (requests.RequestException, RuntimeError, KeyError, ValueError) as e:
+        # Puede haberse creado aunque fallara la respuesta: se vuelve a mirar.
+        time.sleep(5)
+        try:
+            hallado = torneos_del_equipo().get(t["numero"])
+        except (requests.RequestException, ValueError):
+            hallado = None
+        if not hallado:
+            t["estado"], t["error"] = "ERROR", f"{t['numero']}: {e}"[:300]
+            return
+        t["id"] = hallado[0]["id"]
+
+    if verificar(t["id"], t["numero"]):
+        t["estado"] = "CREADO Y VERIFICADO"
     else:
-        print("Mensaje enviado a Telegram.")
+        t["estado"] = "CREADO SIN VERIFICAR"
+        t["error"] = f"{t['numero']}: revisa a mano lichess.org/tournament/{t['id']}"
+    time.sleep(PAUSA_ENTRE_TORNEOS)
+
+
+def registrar(modo: str, lineas: list) -> None:
+    """Anota la ejecucion en el registro (se sube como commit) y en Actions."""
+    ahora = datetime.now(LIMA)
+    url = ""
+    if os.environ.get("GITHUB_RUN_ID"):
+        url = (f"{os.environ.get('GITHUB_SERVER_URL')}/"
+               f"{os.environ.get('GITHUB_REPOSITORY')}/actions/runs/"
+               f"{os.environ['GITHUB_RUN_ID']}")
+    bloque = f"## {ahora:%d/%m/%Y %H:%M} (Lima) - {modo}\n\n"
+    bloque += "\n".join(f"- {x}" for x in lineas) + "\n"
+    if url:
+        bloque += f"\n[Ver ejecucion]({url})\n"
+
+    os.makedirs(os.path.dirname(REGISTRO), exist_ok=True)
+    with open(REGISTRO, "a", encoding="utf-8") as f:
+        f.write(bloque + "\n")
+    resumen = os.environ.get("GITHUB_STEP_SUMMARY")
+    if resumen:
+        with open(resumen, "a", encoding="utf-8") as f:
+            f.write(bloque)
 
 
 # =========================================================================
@@ -268,7 +375,8 @@ def construir_mensaje(modo: str, torneos: list) -> str:
             f"lichess.org/tournament/{t['id']} : {t['nombre']} Arena"
         )
 
-    lineas.append(f"*Unirse al Whatsapp:* {LINK_WHATSAPP}")
+    if LINK_WHATSAPP:
+        lineas.append(f"*Unirse al Whatsapp:* {LINK_WHATSAPP}")
     lineas.append(f"*Unirse al equipo:* {LINK_EQUIPO}")
 
     if modo == "semana":
@@ -308,52 +416,66 @@ def main() -> int:
     print("=" * 62)
     print(f"Modo: {modo}   |   Hoy en Lima: {hoy}")
     print(f"Semana objetivo: lunes {lunes}  (semana #{semanas_desde_ancla(lunes)})")
-    print(f"Torneos a crear: {len(torneos)}   |   DRY RUN: {dry_run}")
+    print(f"Torneos a revisar: {len(torneos)}   |   DRY RUN: {dry_run}")
     print("=" * 62)
 
-    ahora = datetime.now(LIMA)
     token = os.environ.get("LICHESS_TOKEN")
     if not token and not dry_run:
-        print("ERROR: falta la variable de entorno LICHESS_TOKEN")
-        return 1
+        raise RuntimeError("falta la variable de entorno LICHESS_TOKEN")
 
-    creados = []
+    # Si no se puede revisar, no se crea nada (evita duplicados)
+    existentes = torneos_del_equipo()
+
     for t in torneos:
-        etiqueta = (f"[{t['numero']}] {t['dia']:34s} "
-                    f"{t['inicio']:%d/%m %H:%M}  "
-                    f"{t['clock']}+{t['inc']} {t['minutos']}min "
-                    f"{t['variant']}")
+        procesar(t, existentes, token, dry_run)
+        print(f"  [{t['numero']}] {t['inicio']:%d/%m %H:%M}  {t['estado']}"
+              f"  {t.get('id', '')}")
 
-        if t["inicio"] <= ahora:
-            print(f"  SALTADO (fecha pasada)  {etiqueta}")
-            continue
+    listos = [t for t in torneos if "id" in t]
+    errores = [t["error"] for t in torneos if "error" in t]
+    avisos = [t["aviso"] for t in torneos if "aviso" in t]
+    if not LINK_WHATSAPP:
+        avisos.append("falta el secret WHATSAPP_LINK: el mensaje va sin ese enlace")
 
-        if dry_run:
-            t["id"] = "XXXXXXXX"
-            print(f"  SIMULADO  {etiqueta}")
-        else:
-            t["id"] = crear_en_lichess(t, token)
-            print(f"  CREADO    {etiqueta}  -> {t['id']}")
-            time.sleep(PAUSA_ENTRE_TORNEOS)
+    detalle = []
+    for t in torneos:
+        linea = f"{t['numero']}: {t['estado']}"
+        if "id" in t:
+            linea += f" - https://lichess.org/tournament/{t['id']}"
+        detalle.append(linea)
 
-        creados.append(t)
-
-    if not creados:
-        print("\nNo se creo ningun torneo.")
-        return 0
-
-    mensaje = construir_mensaje(modo, creados)
-    print("\n" + "-" * 62)
-    print(mensaje)
-    print("-" * 62 + "\n")
+    mensaje = construir_mensaje(modo, listos) if listos else ""
+    print("\n" + mensaje)
 
     if dry_run:
-        print("DRY RUN: no se envio nada a Telegram.")
-    else:
-        enviar_telegram(mensaje)
+        print("DRY RUN: no se creo, envio ni registro nada.")
+        return 0
 
-    return 0
+    reporte = [("CON ERRORES" if errores else "OK") + f" - torneos {modo}"]
+    reporte += detalle
+    reporte += [f"ERROR {e}" for e in errores]
+    reporte += [f"AVISO: {a}" for a in avisos]
+    enviado = enviar_telegram("\n".join(reporte))
+    if mensaje:
+        # va aparte para copiarlo y pegarlo tal cual en WhatsApp
+        enviado = enviar_telegram(mensaje) and enviado
+
+    registrar(modo, detalle + [f"ERROR {e}" for e in errores]
+              + [f"AVISO: {a}" for a in avisos]
+              + [f"Telegram: {'enviado' if enviado else 'FALLO'}"])
+
+    # Codigo distinto de 0 = la ejecucion sale en rojo en Actions
+    return 1 if errores or not enviado else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as e:
+        aviso = f"FALLO la automatizacion de torneos: {type(e).__name__}: {e}"[:500]
+        print(aviso)
+        if ("--dry-run" not in sys.argv
+                and os.environ.get("DRY_RUN", "").lower() != "true"):
+            enviar_telegram(aviso)
+            registrar(" ".join(sys.argv[1:]), [aviso])
+        sys.exit(1)
